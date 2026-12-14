@@ -22,24 +22,37 @@ namespace HaveIBeenPwnedPlugin
         private bool _isIgnoreExpiredEntriesEnabled = true;
         private bool _isShowGoodNewsOnManualEntryCheckEnabled = false;
         private bool _isModifyPwEntryDatesEnabled = false;
+        private bool _includeRecycleBinEntries;
         private const string Option_CheckPasswordOnEntryTouched = "HaveIBeenPwnedPlugin_Option_CheckPasswordOnEntryTouched";
         private const string Option_IgnoreExpiredEntries = "HaveIBeenPwnedPlugin_Option_IgnoreExpiredEntries";
         private const string Option_ShowGoodNewsOnManualEntryCheck = "HaveIBeenPwnedPlugin_Option_ShowGoodNewsOnManualEntryCheck";
         private const string Option_ModifyPwEntryDates = "HaveIBeenPwnedPlugin_Option_ModifyPwEntryDates";
+        private const string Option_IncludeRecycleBinEntries = "HaveIBeenPwnedPlugin_Option_IncludeRecycleBinEntries";
         private const string BreachedTag = "pwned";
         private const string IgnorePwnedTag = "pwned-ignore";
         private const string BreachCountCustomDataName = "pwned-count";
         private const string Message_NoEntrySelected = "No entry selected!";
         private readonly HIBP _hibp;
         private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
+        private CancellationTokenSource _session;
+        private CancellationTokenSource _bulkScan;
+        private PwDatabase _sessionDatabase;
+        private PwGroup _sessionRoot;
         private readonly Dictionary<PwEntry, EntryCheckContext> _entriesBeingChecked = new Dictionary<PwEntry, EntryCheckContext>();
         private bool _isBulkCheckRunning;
         private bool _terminated;
         private bool _hasReportedHibpError;
         private bool _automaticChecksSuspended;
         private readonly Dictionary<PwEntry, EntryCheckContext> _pendingAutomaticChecks = new Dictionary<PwEntry, EntryCheckContext>();
+        private bool _automaticDrainScheduled;
+        private bool _isAutomaticDrainRunning;
+        private int _automaticQueueGeneration;
+        private bool _entryListRefreshPending;
+        private bool _entryListDetailsPending;
+        private PwDatabase _entryListRefreshDatabase;
+        private Action _refreshEntryList;
         private readonly List<ToolStripMenuItem> _menus = new List<ToolStripMenuItem>();
-        private Action<string[]> _showWarning = messages => MessageService.ShowWarning(messages);
+        private Action<string[]> _showWarning;
         private Action<PwGroup> _displayEntryGroup;
         private SynchronizationContext _uiContext;
         private int _uiThreadId;
@@ -47,7 +60,18 @@ namespace HaveIBeenPwnedPlugin
         public HaveIBeenPwnedPluginExt()
         {
             _hibp = new HIBP();
+            _showWarning = messages => ShowResult(messages, true);
+            _refreshEntryList = () => _pluginHost.MainWindow?.RefreshEntriesList();
             _displayEntryGroup = group => _pluginHost.MainWindow?.UpdateUI(false, null, false, null, true, group, false);
+        }
+
+        private void ShowResult(string[] messages, bool warning = false, bool summary = false)
+        {
+            if (_terminated || messages == null || messages.Length == 0) return;
+            var owner = GlobalWindowManager.TopWindow ?? _pluginHost?.MainWindow;
+            if (owner == null || owner.IsDisposed || owner.Disposing) return;
+            using (var dialog = new PasswordCheckDialog(messages, warning, summary))
+                dialog.ShowDialog(owner);
         }
 
         // Updates are manual through the fork's releases; no automatic update manifest is used.
@@ -80,6 +104,38 @@ namespace HaveIBeenPwnedPlugin
         private void InitializeEvents()
         {
             PwEntry.EntryTouched += PwEntry_TouchedAsync;
+            if (_pluginHost.MainWindow != null)
+            {
+                _pluginHost.MainWindow.UIStateUpdated += DatabaseStateChanged;
+                _pluginHost.MainWindow.FileClosed += DatabaseStateChanged;
+            }
+        }
+
+        private CancellationToken GetSessionToken(PwDatabase database)
+        {
+            DatabaseStateChanged(null, EventArgs.Empty);
+            if (_session == null)
+            {
+                _sessionDatabase = database;
+                _sessionRoot = database.RootGroup;
+                _session = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+            }
+            return _session.Token;
+        }
+
+        private void DatabaseStateChanged(object sender, EventArgs e)
+        {
+            if (_session == null) return;
+            if (!_terminated && ReferenceEquals(_sessionDatabase, _pluginHost.Database) &&
+                _sessionDatabase.IsOpen && ReferenceEquals(_sessionRoot, _sessionDatabase.RootGroup)) return;
+
+            var obsolete = _session;
+            _session = null;
+            _sessionDatabase = null;
+            _sessionRoot = null;
+            DiscardQueuedAutomaticChecks();
+            obsolete.Cancel();
+            obsolete.Dispose();
         }
 
         private void InitializeCustomConfigSettings()
@@ -88,9 +144,10 @@ namespace HaveIBeenPwnedPlugin
             _isIgnoreExpiredEntriesEnabled = _pluginHost.CustomConfig.GetBool(Option_IgnoreExpiredEntries, true);
             _isShowGoodNewsOnManualEntryCheckEnabled = _pluginHost.CustomConfig.GetBool(Option_ShowGoodNewsOnManualEntryCheck, false);
             _isModifyPwEntryDatesEnabled = _pluginHost.CustomConfig.GetBool(Option_ModifyPwEntryDates, false);
+            _includeRecycleBinEntries = _pluginHost.CustomConfig.GetBool(Option_IncludeRecycleBinEntries, false);
         }
 
-        private async void PwEntry_TouchedAsync(object o, ObjectTouchedEventArgs e)
+        private void PwEntry_TouchedAsync(object o, ObjectTouchedEventArgs e)
         {
             if (_terminated) return;
             // Other plugins can touch entries from worker threads. Keep database access,
@@ -111,18 +168,20 @@ namespace HaveIBeenPwnedPlugin
             if (e.Modified && e.Object is PwEntry pwEntry)
             {
                 // EntryTouched also fires for editor/history clones. Only check live entries.
-                if (!new EntryCheckContext(_pluginHost.Database, pwEntry).IsCurrent(_pluginHost.Database) ||
+                var context = new EntryCheckContext(_pluginHost.Database, pwEntry);
+                if (!context.IsCurrent(_pluginHost.Database) ||
                     CheckEntryIgnoreConditions(pwEntry) != PwEntryIgnoreState.None)
                 {
                     return;
                 }
 
-                if (_isBulkCheckRunning)
-                {
-                    _pendingAutomaticChecks[pwEntry] = new EntryCheckContext(_pluginHost.Database, pwEntry);
-                    return;
-                }
-                await CheckHaveIBeenPwnedForEntry(pwEntry, automatic: true);
+                // One latest pending context per live entry; one automatic request at
+                // a time. Posting the drain coalesces a burst of companion-plugin touches.
+                if (_entriesBeingChecked.TryGetValue(pwEntry, out EntryCheckContext inFlight) && inFlight.IsCurrent(_pluginHost.Database)) return;
+                // Bind even an as-yet undispatched queue to this open database session.
+                GetSessionToken(_pluginHost.Database);
+                _pendingAutomaticChecks[pwEntry] = context;
+                ScheduleAutomaticDrain();
             }
         }
 
@@ -134,6 +193,7 @@ namespace HaveIBeenPwnedPlugin
         /// <returns>The <c>PwEntryIgnoreState</c> with the ignore reason</returns>
         private PwEntryIgnoreState CheckEntryIgnoreConditions(PwEntry pwEntry)
         {
+            if (IsExcludedRecycleBinEntry(_pluginHost.Database, pwEntry)) return PwEntryIgnoreState.IsIgnored;
             if (_isIgnoreExpiredEntriesEnabled && pwEntry.IsExpired())
             {
                 return PwEntryIgnoreState.IsExpired;
@@ -152,6 +212,37 @@ namespace HaveIBeenPwnedPlugin
             return PwEntryIgnoreState.None;
         }
 
+        private bool IsExcludedRecycleBinEntry(PwDatabase database, PwEntry entry)
+        {
+            if (_includeRecycleBinEntries || database == null || database.RecycleBinUuid.IsZero) return false;
+            for (var group = entry.ParentGroup; group != null; group = group.ParentGroup)
+                if (group.Uuid.Equals(database.RecycleBinUuid)) return true;
+            return false;
+        }
+
+        private bool HasExcludedReferenceDependency(PwDatabase database, EntryCheckContext context)
+        {
+            return context.Dependencies.Any(entry => IsExcludedRecycleBinEntry(database, entry));
+        }
+
+        private PwEntryIgnoreState CheckContextIgnoreConditions(EntryCheckContext context)
+        {
+            foreach (var entry in context.Dependencies)
+            {
+                var state = CheckEntryIgnoreConditions(entry);
+                if (state != PwEntryIgnoreState.None) return state;
+            }
+            return PwEntryIgnoreState.None;
+        }
+
+        private static string[] EntryResultMessages(PwEntry entry, string result)
+        {
+            return new[] { result,
+                "Entry: " + entry.Strings.ReadSafe(PwDefs.TitleField),
+                "Group: " + (entry.ParentGroup == null ? "" : entry.ParentGroup.Name),
+                "Source: https://haveibeenpwned.com" };
+        }
+
         private async Task CheckHaveIBeenPwnedForEntry(PwEntry pwEntry, Action executesWhenEntryIsGood = null, bool automatic = false)
         {
             if (pwEntry == null)
@@ -159,24 +250,34 @@ namespace HaveIBeenPwnedPlugin
                 throw new ArgumentNullException(nameof(pwEntry));
             }
 
-            // Don't check HIBP with an empty password
-            if (pwEntry.Strings.GetSafe(PwDefs.PasswordField).IsEmpty)
-            {
-                return;
-            }
-
+            // Empty and unsupported passwords use the same skip notification for manual checks.
             var context = new EntryCheckContext(_pluginHost.Database, pwEntry);
             if (_terminated || _isBulkCheckRunning || !context.IsCurrent(_pluginHost.Database)) return;
+            if (HasExcludedReferenceDependency(_pluginHost.Database, context))
+            {
+                if (!automatic) _showWarning(new[] { "Password check skipped.",
+                    "The entry or a referenced password is in the excluded Recycle Bin. Existing breach information has been preserved." });
+                return;
+            }
+            if (!context.HasCheckablePassword)
+            {
+                if (!automatic) _showWarning(new[] { "Password check skipped.",
+                    "The password is empty or uses an unsupported, dynamic or unresolved reference. Existing breach information has been preserved." });
+                return;
+            }
+            if (automatic && CheckContextIgnoreConditions(context) != PwEntryIgnoreState.None) return;
             if (_entriesBeingChecked.TryGetValue(pwEntry, out EntryCheckContext pending) && pending.IsCurrent(_pluginHost.Database)) return;
             _entriesBeingChecked[pwEntry] = context;
+            var sessionToken = GetSessionToken(_pluginHost.Database);
             RefreshMenus();
             try
             {
                 using (SHA1 sha1 = SHA1.Create())
                 {
-                    var (isBreached, breachCount) = await _hibp.CheckRangeAsync(ComputeSha1HexPartsFromEntry(pwEntry, sha1), _shutdown.Token);
-                    if (_terminated || !context.IsCurrent(_pluginHost.Database) ||
-                        (automatic && (!_checkPasswordOnEntryTouched || CheckEntryIgnoreConditions(pwEntry) != PwEntryIgnoreState.None))) return;
+                    var (isBreached, breachCount) = await _hibp.CheckRangeAsync(ComputeSha1HexPartsFromContext(context, sha1), sessionToken);
+                    if (sessionToken.IsCancellationRequested || _terminated || !context.IsCurrent(_pluginHost.Database) ||
+                        HasExcludedReferenceDependency(_pluginHost.Database, context) ||
+                        (automatic && (!_checkPasswordOnEntryTouched || CheckContextIgnoreConditions(context) != PwEntryIgnoreState.None))) return;
 
                     bool entryModified = false;
                     if (isBreached)
@@ -184,24 +285,26 @@ namespace HaveIBeenPwnedPlugin
                         entryModified = UpdateEntryWithBreachInformation(pwEntry, breachCount);
                         UpdateUI_EntryList(entryModified);
 
-                        _showWarning(new[] { $"This password appears in breach data {breachCount} times.", "Source: https://haveibeenpwned.com" });
+                        if (sessionToken.IsCancellationRequested || _terminated || !context.IsCurrent(_pluginHost.Database)) return;
+                        _showWarning(EntryResultMessages(pwEntry, $"This password appears in breach data {breachCount} times."));
                     }
                     else
                     {
                         entryModified = UpdateEntryRemoveBreachInformation(pwEntry);
                         UpdateUI_EntryList(entryModified);
+                        if (sessionToken.IsCancellationRequested || _terminated || !context.IsCurrent(_pluginHost.Database)) return;
                         executesWhenEntryIsGood?.Invoke();
                     }
                 }
             }
             catch (HttpRequestException)
             {
-                if (!_terminated && context.IsCurrent(_pluginHost.Database)) SetHibpErrorState(automatic);
+                if (!sessionToken.IsCancellationRequested && !_terminated && context.IsCurrent(_pluginHost.Database)) SetHibpErrorState(automatic);
             }
             catch (OperationCanceledException)
             {
                 // HttpClient timeouts also arrive as cancellation on .NET Framework.
-                if (!_terminated && context.IsCurrent(_pluginHost.Database)) SetHibpErrorState(automatic);
+                if (!sessionToken.IsCancellationRequested && !_terminated && context.IsCurrent(_pluginHost.Database)) SetHibpErrorState(automatic);
             }
             finally
             {
@@ -213,32 +316,108 @@ namespace HaveIBeenPwnedPlugin
 
         private void SetHibpErrorState(bool automatic = true)
         {
-            UnsubscribeEvents();
-            _automaticChecksSuspended = true;
-            _pendingAutomaticChecks.Clear();
+            _automaticChecksSuspended = _checkPasswordOnEntryTouched;
+            FlushPendingEntryListRefresh();
+            DiscardQueuedAutomaticChecks();
+            RefreshMenus();
             if (_terminated || (automatic && _hasReportedHibpError)) return;
-            _hasReportedHibpError = true;
+            _hasReportedHibpError = _automaticChecksSuspended;
             _showWarning(new[] { "The HIBP password check failed (connection, timeout or invalid response).",
                 "No clean result was obtained. Existing breach information has been preserved.",
-                "Automatic checks are disabled until KeePass restarts. Manual checks remain available." });
+                _automaticChecksSuspended ? "Use Resume automatic checks in the Have I Been Pwned menu to try again." :
+                    "Try the manual check again later." });
+        }
+
+        private void ResumeAutomaticChecks(object sender, EventArgs e)
+        {
+            if (_terminated || !_automaticChecksSuspended || !_checkPasswordOnEntryTouched) return;
+            _automaticChecksSuspended = false;
+            _hasReportedHibpError = false;
+            RefreshMenus();
+        }
+
+        private void CancelBulkScan(object sender, EventArgs e)
+        {
+            _bulkScan?.Cancel();
+            RefreshMenus();
         }
 
         private async Task DrainPendingAutomaticChecksAsync()
         {
-            var pending = _pendingAutomaticChecks.ToArray();
-            _pendingAutomaticChecks.Clear();
-            foreach (var item in pending)
+            if (_isAutomaticDrainRunning || _isBulkCheckRunning) return;
+            int generation = _automaticQueueGeneration;
+            _isAutomaticDrainRunning = true;
+            RefreshMenus();
+            try
             {
-                if (_terminated || _automaticChecksSuspended || !_checkPasswordOnEntryTouched) break;
-                if (item.Value.IsCurrent(_pluginHost.Database) && CheckEntryIgnoreConditions(item.Key) == PwEntryIgnoreState.None)
-                    await CheckHaveIBeenPwnedForEntry(item.Key, automatic: true);
+                int completed = 0;
+                while (_pendingAutomaticChecks.Count > 0 && generation == _automaticQueueGeneration &&
+                    !_terminated && !_automaticChecksSuspended && _checkPasswordOnEntryTouched && !_isBulkCheckRunning)
+                {
+                    var item = _pendingAutomaticChecks.First();
+                    _pendingAutomaticChecks.Remove(item.Key);
+                    if (item.Value.IsCurrent(_pluginHost.Database) && CheckEntryIgnoreConditions(item.Key) == PwEntryIgnoreState.None)
+                        await CheckHaveIBeenPwnedForEntry(item.Key, automatic: true);
+                    // Keep the UI responsive even when responses complete synchronously.
+                    if (++completed % 16 == 0)
+                    {
+                        FlushPendingEntryListRefresh();
+                        await Task.Yield();
+                    }
+                }
+            }
+            finally
+            {
+                _isAutomaticDrainRunning = false;
+                FlushPendingEntryListRefresh();
+                RefreshMenus();
+                ScheduleAutomaticDrain();
             }
         }
+
+        private void ScheduleAutomaticDrain()
+        {
+            if (_terminated || _automaticChecksSuspended || !_checkPasswordOnEntryTouched || _isBulkCheckRunning ||
+                _isAutomaticDrainRunning || _automaticDrainScheduled || _pendingAutomaticChecks.Count == 0) return;
+            int generation = _automaticQueueGeneration;
+            _automaticDrainScheduled = true;
+            RefreshMenus();
+            if (_uiContext == null)
+            {
+                RunScheduledAutomaticDrain(generation);
+                return;
+            }
+            try
+            {
+                _uiContext.Post(_ => RunScheduledAutomaticDrain(generation), null);
+            }
+            catch (InvalidAsynchronousStateException) { DiscardQueuedAutomaticChecks(); }
+            catch (InvalidOperationException) { DiscardQueuedAutomaticChecks(); }
+        }
+
+        private async void RunScheduledAutomaticDrain(int generation)
+        {
+            if (generation != _automaticQueueGeneration) return;
+            _automaticDrainScheduled = false;
+            await DrainPendingAutomaticChecksAsync();
+        }
+
+        private void DiscardQueuedAutomaticChecks()
+        {
+            ++_automaticQueueGeneration;
+            _pendingAutomaticChecks.Clear();
+            _automaticDrainScheduled = false;
+            _entryListRefreshPending = false;
+            _entryListDetailsPending = false;
+            _entryListRefreshDatabase = null;
+        }
+
+        private bool IsBusy => _isBulkCheckRunning || _isAutomaticDrainRunning || _automaticDrainScheduled || _entriesBeingChecked.Count > 0;
 
         private void RefreshMenus()
         {
             _menus.RemoveAll(menu => menu.IsDisposed);
-            bool busy = _isBulkCheckRunning || _entriesBeingChecked.Count > 0;
+            bool busy = IsBusy;
             foreach (var menu in _menus)
             {
                 foreach (ToolStripItem item in menu.DropDownItems)
@@ -248,11 +427,14 @@ namespace HaveIBeenPwnedPlugin
                     if (option.Name == Option_CheckPasswordOnEntryTouched)
                     {
                         option.Checked = _checkPasswordOnEntryTouched;
-                        option.Text = _automaticChecksSuspended ? "Automatic checks paused until restart" : "Check modified entries automatically";
+                        option.Text = _automaticChecksSuspended ? "Check modified entries automatically (paused)" : "Check modified entries automatically";
                     }
+                    else if (option.Name == "ResumeAutomatic") option.Enabled = !_terminated && _automaticChecksSuspended && _checkPasswordOnEntryTouched;
+                    else if (option.Name == "CancelScan") option.Enabled = !_terminated && _bulkScan != null && !_bulkScan.IsCancellationRequested;
                     else if (option.Name == Option_IgnoreExpiredEntries) option.Checked = _isIgnoreExpiredEntriesEnabled;
                     else if (option.Name == Option_ShowGoodNewsOnManualEntryCheck) option.Checked = _isShowGoodNewsOnManualEntryCheckEnabled;
                     else if (option.Name == Option_ModifyPwEntryDates) option.Checked = _isModifyPwEntryDatesEnabled;
+                    else if (option.Name == Option_IncludeRecycleBinEntries) option.Checked = _includeRecycleBinEntries;
                     else if (option.Name == "CheckCurrent" || option.Name == "CheckAll" || option.Name == "ShowAffectedAccounts")
                         option.Enabled = !_terminated && !busy && _pluginHost != null && IsDatabaseOpen();
                 }
@@ -308,7 +490,8 @@ namespace HaveIBeenPwnedPlugin
         {
             if (_terminated) return;
             _terminated = true;
-            _pendingAutomaticChecks.Clear();
+            DatabaseStateChanged(null, EventArgs.Empty);
+            DiscardQueuedAutomaticChecks();
             RefreshMenus();
             UnsubscribeEvents();
             _shutdown.Cancel();
@@ -320,6 +503,11 @@ namespace HaveIBeenPwnedPlugin
         private void UnsubscribeEvents()
         {
             PwEntry.EntryTouched -= PwEntry_TouchedAsync;
+            if (_pluginHost?.MainWindow != null)
+            {
+                _pluginHost.MainWindow.UIStateUpdated -= DatabaseStateChanged;
+                _pluginHost.MainWindow.FileClosed -= DatabaseStateChanged;
+            }
         }
 
         private void SaveCurrentCustomConfigSettings()
@@ -328,6 +516,7 @@ namespace HaveIBeenPwnedPlugin
             _pluginHost.CustomConfig.SetBool(Option_IgnoreExpiredEntries, _isIgnoreExpiredEntriesEnabled);
             _pluginHost.CustomConfig.SetBool(Option_ShowGoodNewsOnManualEntryCheck, _isShowGoodNewsOnManualEntryCheckEnabled);
             _pluginHost.CustomConfig.SetBool(Option_ModifyPwEntryDates, _isModifyPwEntryDatesEnabled);
+            _pluginHost.CustomConfig.SetBool(Option_IncludeRecycleBinEntries, _includeRecycleBinEntries);
         }
 
         public override ToolStripMenuItem GetMenuItem(PluginMenuType t)
@@ -355,6 +544,7 @@ namespace HaveIBeenPwnedPlugin
             };
             checkAllPasswordsMenuItem.Click += CheckAllPasswordsMenuItem_ClickAsync;
             pluginRootMenuItem.DropDownItems.Add(checkAllPasswordsMenuItem);
+            pluginRootMenuItem.DropDownItems.Add(new ToolStripMenuItem("Cancel scan", null, CancelBulkScan) { Name = "CancelScan" });
 
             ToolStripMenuItem showAffectedAccountsMenuItem = new ToolStripMenuItem
             {
@@ -364,7 +554,7 @@ namespace HaveIBeenPwnedPlugin
             };
             showAffectedAccountsMenuItem.Click += (sender, args) =>
             {
-                if (_terminated || _isBulkCheckRunning || _entriesBeingChecked.Count > 0 || !IsDatabaseOpen()) return;
+                if (_terminated || IsBusy || !IsDatabaseOpen()) return;
                 var database = _pluginHost.Database;
                 ShowAffectedAccounts(database, database.RootGroup);
             };
@@ -392,6 +582,7 @@ namespace HaveIBeenPwnedPlugin
             };
             checkBoxMenuItem_Option_CheckPasswordOnEntryTouched.Click += CheckBoxMenuItem_Option_CheckPasswordOnEntryTouched_Click;
             pluginRootMenuItem.DropDownItems.Add(checkBoxMenuItem_Option_CheckPasswordOnEntryTouched);
+            pluginRootMenuItem.DropDownItems.Add(new ToolStripMenuItem("Resume automatic checks", null, ResumeAutomaticChecks) { Name = "ResumeAutomatic" });
 
             ToolStripMenuItem checkBoxMenuItem_Option_SkipExpiredEntries = new ToolStripMenuItem
             {
@@ -401,6 +592,20 @@ namespace HaveIBeenPwnedPlugin
             };
             checkBoxMenuItem_Option_SkipExpiredEntries.Click += CheckBoxMenuItem_Option_SkipExpiredEntries_Click;
             pluginRootMenuItem.DropDownItems.Add(checkBoxMenuItem_Option_SkipExpiredEntries);
+
+            var includeRecycleBin = new ToolStripMenuItem
+            {
+                Name = Option_IncludeRecycleBinEntries,
+                Text = "Include Recycle Bin entries",
+                ToolTipText = "Include deleted entries in password checks and the affected-account list.",
+                Checked = _includeRecycleBinEntries
+            };
+            includeRecycleBin.Click += (sender, args) =>
+            {
+                _includeRecycleBinEntries = !_includeRecycleBinEntries;
+                RefreshMenus();
+            };
+            pluginRootMenuItem.DropDownItems.Add(includeRecycleBin);
 
             ToolStripMenuItem checkBoxMenuItem_Option_ShowGoodNewsOnManualEntryCheck = new ToolStripMenuItem
             {
@@ -415,6 +620,7 @@ namespace HaveIBeenPwnedPlugin
             {
                 Name = Option_ModifyPwEntryDates,
                 Text = "Update entry timestamps when breach information changes",
+                ToolTipText = "Recommended for synchronised databases: without a newer entry timestamp, KeePass may not propagate changed breach tags and counts. This also changes the entry's modification and access dates.",
                 Checked = _isModifyPwEntryDatesEnabled
             };
             checkBoxMenuItem_Option_ModifyPwEntryDates.Click += CheckBoxMenuItem_Option_ModifyPwEntryDates_Click;
@@ -455,14 +661,13 @@ namespace HaveIBeenPwnedPlugin
                 {
                     if (_isShowGoodNewsOnManualEntryCheckEnabled)
                     {
-                        MessageService.ShowInfoEx("No breach found", $"This password was not found in HIBP breach data.",
-                                                               $"Source: https://haveibeenpwned.com");
+                        ShowResult(EntryResultMessages(selectedEntry, "This password was not found in HIBP breach data."));
                     }
                 });
             }
             else
             {
-                MessageService.ShowInfo(Message_NoEntrySelected);
+                ShowResult(new[] { Message_NoEntrySelected });
             }
         }
 
@@ -483,7 +688,7 @@ namespace HaveIBeenPwnedPlugin
             }
             else
             {
-                MessageService.ShowInfo(Message_NoEntrySelected);
+                ShowResult(new[] { Message_NoEntrySelected });
             }
         }
 
@@ -506,14 +711,24 @@ namespace HaveIBeenPwnedPlugin
 
         private async void CheckAllPasswordsMenuItem_ClickAsync(object sender, EventArgs e)
         {
-            if (_terminated || _isBulkCheckRunning || _entriesBeingChecked.Count > 0 || !IsDatabaseOpen()) return;
+            if (_terminated || IsBusy || !IsDatabaseOpen()) return;
 
-            var messages = await CheckAllPasswordsAsync(_pluginHost.Database, _pluginHost.MainWindow.CreateStatusBarLogger());
-            if (!_terminated) MessageService.ShowInfo(messages);
+            var database = _pluginHost.Database;
+            var sessionToken = GetSessionToken(database);
+            var messages = await CheckAllPasswordsAsync(database, _pluginHost.MainWindow.CreateStatusBarLogger());
+            if (!_terminated && !sessionToken.IsCancellationRequested && ReferenceEquals(database, _pluginHost.Database) && database.IsOpen)
+                ShowResult(messages, summary: true);
         }
 
         private bool ShowAffectedAccounts(PwDatabase database, PwGroup rootGroup)
         {
+            int ignored;
+            return DisplayAffectedAccounts(database, rootGroup, out ignored);
+        }
+
+        private bool DisplayAffectedAccounts(PwDatabase database, PwGroup rootGroup, out int displayedCount)
+        {
+            displayedCount = 0;
             if (_terminated || database == null || !database.IsOpen || rootGroup == null ||
                 !ReferenceEquals(database, _pluginHost.Database) || !ReferenceEquals(rootGroup, database.RootGroup)) return false;
 
@@ -526,9 +741,12 @@ namespace HaveIBeenPwnedPlugin
                     "A password match does not establish that this particular account was breached."
             };
             foreach (var entry in rootGroup.GetEntries(true))
-                if (entry.HasTag(BreachedTag)) results.AddEntry(entry, false, false);
+                if (entry.HasTag(BreachedTag) && !IsExcludedRecycleBinEntry(database, entry)) results.AddEntry(entry, false, false);
 
             _displayEntryGroup(results);
+            if (_terminated || !database.IsOpen || !ReferenceEquals(database, _pluginHost.Database) ||
+                !ReferenceEquals(rootGroup, database.RootGroup)) return false;
+            displayedCount = (int)results.Entries.UCount;
             return true;
         }
 
@@ -539,13 +757,20 @@ namespace HaveIBeenPwnedPlugin
             int skippedExpiredEntriesCount = 0;
             int skippedIgnoredEntriesCount = 0;
             int skippedEmptyPasswordEntriesCount = 0;
+            int skippedUnresolvedReferencesCount = 0;
             int skippedChangedEntriesCount = 0;
+            int skippedRecycleBinEntriesCount = 0;
             int checkedEntriesCount = 0;
             int pwnedEntriesCount = 0;
             int addedPwnedTagCount = 0;
             int removedPwnedTagCount = 0;
             bool modified = false;
             bool interrupted = false;
+            var sessionToken = GetSessionToken(database);
+            var scan = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            var scanToken = scan.Token;
+            var rangeCache = new HIBP.RangeCache();
+            _bulkScan = scan;
             _isBulkCheckRunning = true;
             RefreshMenus();
             try
@@ -555,6 +780,7 @@ namespace HaveIBeenPwnedPlugin
                 {
                     for (int i = 0; i < entries.Count; i++)
                     {
+                        scanToken.ThrowIfCancellationRequested();
                         if (_terminated || !database.IsOpen || !ReferenceEquals(database, _pluginHost.Database) ||
                             !ReferenceEquals(rootGroup, database.RootGroup))
                         {
@@ -563,21 +789,23 @@ namespace HaveIBeenPwnedPlugin
                         }
                         PwEntry entry = entries[i];
                         var context = new EntryCheckContext(database, entry);
-                        var ignoreState = CheckEntryIgnoreConditions(entry);
-                        if (ignoreState == PwEntryIgnoreState.IsExpired) skippedExpiredEntriesCount++;
+                        var ignoreState = CheckContextIgnoreConditions(context);
+                        if (HasExcludedReferenceDependency(database, context)) skippedRecycleBinEntriesCount++;
+                        else if (ignoreState == PwEntryIgnoreState.IsExpired) skippedExpiredEntriesCount++;
                         else if (ignoreState == PwEntryIgnoreState.IsIgnored) skippedIgnoredEntriesCount++;
                         else if (ignoreState == PwEntryIgnoreState.IsEmptyPassword) skippedEmptyPasswordEntriesCount++;
                         else if (!context.IsCurrent(_pluginHost.Database)) skippedChangedEntriesCount++;
+                        else if (!context.HasCheckablePassword) skippedUnresolvedReferencesCount++;
                         else
                         {
-                            var result = await _hibp.CheckRangeAsync(ComputeSha1HexPartsFromEntry(entry, sha1), _shutdown.Token);
-                            if (_terminated || !database.IsOpen || !ReferenceEquals(database, _pluginHost.Database) ||
+                            var result = await _hibp.CheckRangeAsync(ComputeSha1HexPartsFromContext(context, sha1), scanToken, rangeCache);
+                            if (scanToken.IsCancellationRequested || _terminated || !database.IsOpen || !ReferenceEquals(database, _pluginHost.Database) ||
                                 !ReferenceEquals(rootGroup, database.RootGroup))
                             {
                                 interrupted = true;
                                 break;
                             }
-                            if (!context.IsCurrent(_pluginHost.Database) || CheckEntryIgnoreConditions(entry) != PwEntryIgnoreState.None)
+                            if (!context.IsCurrent(_pluginHost.Database) || CheckContextIgnoreConditions(context) != PwEntryIgnoreState.None)
                             {
                                 skippedChangedEntriesCount++;
                             }
@@ -611,35 +839,54 @@ namespace HaveIBeenPwnedPlugin
             catch (HttpRequestException)
             {
                 interrupted = true;
-                SetHibpErrorState();
+                if (!scanToken.IsCancellationRequested && !_terminated && database.IsOpen && ReferenceEquals(database, _pluginHost.Database))
+                    SetHibpErrorState(automatic: false);
             }
             catch (OperationCanceledException)
             {
                 interrupted = true;
-                if (!_terminated) SetHibpErrorState();
+                if (!scanToken.IsCancellationRequested && !_terminated && database.IsOpen && ReferenceEquals(database, _pluginHost.Database))
+                    SetHibpErrorState(automatic: false);
             }
             finally
             {
                 try { statusBarLogger.EndLogging(); }
-                finally { _isBulkCheckRunning = false; RefreshMenus(); }
-                await DrainPendingAutomaticChecksAsync();
+                finally
+                {
+                    rangeCache.Clear();
+                    _bulkScan = null;
+                    scan.Dispose();
+                    _isBulkCheckRunning = false;
+                    RefreshMenus();
+                }
+                if (scanToken.IsCancellationRequested)
+                    ScheduleAutomaticDrain();
+                else
+                    await DrainPendingAutomaticChecksAsync();
             }
 
             if (_terminated) return new string[0];
-            if (ReferenceEquals(database, _pluginHost.Database) && database.IsOpen && ReferenceEquals(rootGroup, database.RootGroup))
+            int currentlyFlaggedCount = 0;
+            if (!sessionToken.IsCancellationRequested && ReferenceEquals(database, _pluginHost.Database) && database.IsOpen && ReferenceEquals(rootGroup, database.RootGroup))
             {
                 UpdateUI_EntryList(false, modified);
-                ShowAffectedAccounts(database, rootGroup);
+                if (sessionToken.IsCancellationRequested ||
+                    !DisplayAffectedAccounts(database, rootGroup, out currentlyFlaggedCount)) return new string[0];
+                if (sessionToken.IsCancellationRequested) return new string[0];
             }
-            return new[] { interrupted ? "Password check incomplete." : "Password check completed.",
+            return new[] { scanToken.IsCancellationRequested && !sessionToken.IsCancellationRequested ? "Password check cancelled." :
+                                    interrupted || sessionToken.IsCancellationRequested ? "Password check incomplete." : "Password check completed.",
                                     $"Checked entries: {checkedEntriesCount}",
-                                    $"Pwned entries: {pwnedEntriesCount}",
+                                    $"Breached entries found during the main scan: {pwnedEntriesCount}",
+                                    $"Currently flagged accounts (last recorded results): {currentlyFlaggedCount}",
                                     $"New pwned entries: {addedPwnedTagCount}",
                                     $"Entries not pwned anymore: {removedPwnedTagCount}",
                                     $"Skipped expired entries: {skippedExpiredEntriesCount}",
                                     $"Skipped ignored entries: {skippedIgnoredEntriesCount}",
                                     $"Skipped entries with empty passwords: {skippedEmptyPasswordEntriesCount}",
+                                    $"Skipped unsupported, dynamic or unresolved password references: {skippedUnresolvedReferencesCount}",
                                     $"Skipped changed or unavailable entries: {skippedChangedEntriesCount}",
+                                    $"Skipped Recycle Bin entries: {skippedRecycleBinEntriesCount}",
                                     "Use 'Show accounts with breached passwords' to reopen last recorded results, including skipped entries.",
                                     "A password match does not establish that the account itself was breached." };
         }
@@ -655,10 +902,30 @@ namespace HaveIBeenPwnedPlugin
             {
                 _pluginHost.Database.Modified = true;
             }
-            _pluginHost.MainWindow?.RefreshEntriesList();
+            if (_isAutomaticDrainRunning)
+            {
+                _entryListRefreshPending = true;
+                _entryListDetailsPending |= setModified || refreshDetails;
+                _entryListRefreshDatabase = _pluginHost.Database;
+                return;
+            }
+            _refreshEntryList();
             // Detail panels may paint live tags without observing date changes.
             // Repaint child controls while preserving entry dates and selection.
             if (setModified || refreshDetails) _pluginHost.MainWindow?.Invalidate(true);
+        }
+
+        private void FlushPendingEntryListRefresh()
+        {
+            bool refresh = _entryListRefreshPending;
+            bool details = _entryListDetailsPending;
+            var database = _entryListRefreshDatabase;
+            _entryListRefreshPending = false;
+            _entryListDetailsPending = false;
+            _entryListRefreshDatabase = null;
+            if (!refresh || _terminated || database == null || !database.IsOpen || !ReferenceEquals(database, _pluginHost.Database)) return;
+            _refreshEntryList();
+            if (details) _pluginHost.MainWindow?.Invalidate(true);
         }
 
         private (string sha1Prefix, string sha1Suffix) ComputeSha1HexPartsFromEntry(PwEntry entry, SHA1 sha1)
@@ -675,9 +942,27 @@ namespace HaveIBeenPwnedPlugin
             }
         }
 
+        private (string sha1Prefix, string sha1Suffix) ComputeSha1HexPartsFromContext(EntryCheckContext context, SHA1 sha1)
+        {
+            byte[] passwordBytes = context.ReadPasswordUtf8();
+            try
+            {
+                string sha1Hex = BitConverter.ToString(sha1.ComputeHash(passwordBytes)).Replace("-", string.Empty);
+                return (sha1Hex.Substring(0, 5), sha1Hex.Substring(5));
+            }
+            finally { MemUtil.ZeroByteArray(passwordBytes); }
+        }
+
         private void CheckBoxMenuItem_Option_CheckPasswordOnEntryTouched_Click(object sender, EventArgs e)
         {
             _checkPasswordOnEntryTouched = !_checkPasswordOnEntryTouched;
+            if (!_checkPasswordOnEntryTouched)
+            {
+                _automaticChecksSuspended = false;
+                _hasReportedHibpError = false;
+                FlushPendingEntryListRefresh();
+                DiscardQueuedAutomaticChecks();
+            }
             UIUtil.SetChecked(sender as ToolStripMenuItem, _checkPasswordOnEntryTouched);
             RefreshMenus();
         }

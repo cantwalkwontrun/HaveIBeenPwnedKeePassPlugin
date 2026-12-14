@@ -76,6 +76,7 @@ internal static partial class Program
     {
         var previous = SynchronizationContext.Current; var context = new PumpContext(); SynchronizationContext.SetSynchronizationContext(context);
         var host = new FakeHost { Database = Database() }; var first = Entry(); var second = Entry();
+        second.Strings.Set(PwDefs.PasswordField, new ProtectedString(true, "second-reentrancy-synthetic-password"));
         first.AddTag("pwned"); first.CustomData.Set("pwned-count", "3");
         host.Database.RootGroup.AddEntry(first, true); host.Database.RootGroup.AddEntry(second, true);
         int requests = 0; var pending = new TaskCompletionSource<HttpResponseMessage>();

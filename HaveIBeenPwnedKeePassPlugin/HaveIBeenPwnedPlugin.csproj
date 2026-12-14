@@ -46,6 +46,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="HaveIBeenPwnedPluginExt.cs" />
+    <Compile Include="PasswordCheckDialog.cs" />
     <Compile Include="HIBP.cs" />
     <Compile Include="EntryCheckContext.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

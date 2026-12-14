@@ -173,8 +173,12 @@ internal static partial class Program
                 Assert(result != null);
                 bool deferred = responses.Count == 0;
                 Assert(first.HasTag("pwned") && first.CustomData.Get("pwned-count") == "4");
-                context.Until(() => responses.Count == entries.Length);
-                foreach (var response in responses) response.SetResult(Response(new string('F', 35) + ":1"));
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    int expected = i + 1;
+                    context.Until(() => responses.Count == expected);
+                    responses[i].SetResult(Response(new string('F', 35) + ":1"));
+                }
                 context.Until(() => { foreach (var entry in entries) if (entry.HasTag("pwned")) return false; return true; });
                 foreach (var entry in entries) Assert(entry.CustomIconUuid.Equals(result.Uuid) && entry.CustomData.Get("pwned-count") == null);
                 Assert((dashboardDispatches || deferred) && !wrongThread && ReferenceEquals(password, first.Strings.GetSafe(PwDefs.PasswordField)));

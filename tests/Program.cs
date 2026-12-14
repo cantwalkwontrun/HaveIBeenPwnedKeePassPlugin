@@ -63,6 +63,20 @@ internal static partial class Program
                     Throws<HttpRequestException>(() => Check(hibp).GetAwaiter().GetResult());
             });
         }
+        Run("a partial HTTP response cannot report a password as clean", () =>
+        {
+            var response = Response(new string('F', 35) + ":1");
+            response.StatusCode = HttpStatusCode.PartialContent;
+            using (var hibp = NewClient(new FakeHandler((r, t) => Task.FromResult(response))))
+                Throws<HttpRequestException>(() => Check(hibp).GetAwaiter().GetResult());
+        });
+        Run("an unknown response charset is handled as a service error", () =>
+        {
+            var response = Response(Suffix + ":1");
+            response.Content.Headers.ContentType.CharSet = "unknown-test-charset";
+            using (var hibp = NewClient(new FakeHandler((r, t) => Task.FromResult(response))))
+                Throws<HttpRequestException>(() => Check(hibp).GetAwaiter().GetResult());
+        });
         Run("separate plugin clients survive disposal", () =>
         {
             using (var first = NewClient(new FakeHandler((r, t) => Task.FromResult(Response(Suffix + ":1")))))
@@ -186,7 +200,11 @@ internal static partial class Program
             }
         });
         RunReviewTests();
+        RunSessionTests();
+        RunReferenceTests();
+        RunUXTests();
         RunAffectedAccountTests();
+        RunEfficiencyTests();
         RunWorkerEventTests();
         int dashboarderOption = Array.IndexOf(args, "--dashboarder");
         if (dashboarderOption >= 0)
@@ -243,6 +261,7 @@ internal static partial class Program
         var host = new FakeHost { Database = Database() }; var original = host.Database;
         var first = Entry(); first.AddTag("pwned"); first.CustomData.Set("pwned-count", "4");
         var second = Entry(); second.AddTag("pwned"); second.CustomData.Set("pwned-count", "4");
+        second.Strings.Set(PwDefs.PasswordField, new ProtectedString(true, "second-bulk-synthetic-password"));
         if (scenario != "empty") { original.RootGroup.AddEntry(first, true); if (scenario != "switched-last") original.RootGroup.AddEntry(second, true); }
         if (scenario == "ignored") { first.AddTag("pwned-ignore"); second.Strings.Set(PwDefs.PasswordField, ProtectedString.Empty); }
         var pending = new TaskCompletionSource<HttpResponseMessage>(); int requests = 0;

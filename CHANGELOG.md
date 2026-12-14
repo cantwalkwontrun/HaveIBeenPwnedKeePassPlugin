@@ -6,7 +6,19 @@ lang: en-GB
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-14
+
+### Fixed
+- Reject partial range responses and invalid response encodings without clearing existing breach information.
+- Skip registered Unicode placeholders and explain skipped manual checks. Use KeePass-managed dialogs that follow Fluent Theme and close on lock.
+
+### Changed
+- Resolve whole-field KeePass password references by UUID, including chains. Skip unsupported or changed references and preserve their previous breach information.
+- Reuse recent HIBP ranges during a bulk scan. Queue automatic checks one at a time and combine list refreshes.
+- Add **Cancel scan** and **Resume automatic checks**. Cancel outstanding requests when the active database closes, locks or changes.
+- Exclude Recycle Bin entries and subgroups by default, with an explicit option to include them in checks and affected-account results.
+- Identify the checked entry and group in local single-entry notifications, and distinguish main-scan breach counts from the final number of flagged accounts.
+- Explain entry timestamp requirements and merge-direction effects when synchronising breach tags and counts between databases.
 
 ## [0.11.0] - 2026-11-13
 ### Added
@@ -91,7 +103,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  - Check HIBP Pnwed Passwords service when an entry gets modified (optional)
  - Big thanks to [Troy Hunt] and [Junade Ali] who make this possible!
 
-[Unreleased]: https://github.com/kapsiR/HaveIBeenPwnedKeePassPlugin/compare/v0.9.0...HEAD
+[0.12.0]: https://github.com/cantwalkwontrun/HaveIBeenPwnedKeePassPlugin/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/cantwalkwontrun/HaveIBeenPwnedKeePassPlugin/releases/tag/v0.11.0
 [0.10.0]: https://github.com/kapsiR/HaveIBeenPwnedKeePassPlugin/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/kapsiR/HaveIBeenPwnedKeePassPlugin/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/kapsiR/HaveIBeenPwnedKeePassPlugin/compare/v0.7.1...v0.8.0

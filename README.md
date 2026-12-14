@@ -8,13 +8,23 @@ lang: en-GB
 
 This maintenance fork fixes stale asynchronous results, history/editor-copy checks, HTTP error handling and breach metadata. It also retains automatic checks queued during bulk scans, preserves clean state after saving unchanged results and synchronises settings across menus. See [REVIEW.md](./REVIEW.md) for findings, verification and limitations.
 
-Version **0.11.0** is distributed as `HaveIBeenPwnedPlugin.dll` from this fork's [releases](https://github.com/cantwalkwontrun/HaveIBeenPwnedKeePassPlugin/releases). KeePass update notifications remain intentionally disabled; check the fork releases manually. Verify the DLL with `Get-FileHash -Algorithm SHA256` against the release's `SHA256SUMS.txt`.
+Version **0.12.0** is distributed as `HaveIBeenPwnedPlugin.dll` from this fork's [releases](https://github.com/cantwalkwontrun/HaveIBeenPwnedKeePassPlugin/releases). KeePass update notifications remain intentionally disabled; check the fork releases manually. Verify the DLL with `Get-FileHash -Algorithm SHA256` against the release's `SHA256SUMS.txt`.
 
 ## Viewing affected accounts
+
+The plugin uses KeePass windows for individual results, warnings and scan summaries. If [Fluent Theme](https://github.com/WestMc002/KeePass-Fluent-Theme) is active, these windows follow its current appearance, including changes while they are open. Choose the system setting in Fluent Theme to follow Windows. Without Fluent Theme, the dialogs use standard Windows controls.
 
 After **Check all passwords**, the plugin displays entries tagged `pwned` in KeePass's normal entry list. Use **Tools → Have I Been Pwned → Show accounts with breached passwords** to reopen the list without another network request. Your configured Title, User Name and URL columns identify each account; double-click an entry to edit it as usual. Select a group to return to your normal view.
 
 These are **last recorded password-check results**. Ignored, expired, changed or unchecked entries can retain an older `pwned` tag. Reopening the list refreshes its membership; a completed bulk scan also replaces it, including with an empty list when no tags remain. A password match means that the password appears in HIBP data; it does not establish that the particular account was breached. This feature adds no account or email-address lookup and sends no entry titles, usernames or URLs to HIBP.
+
+The plugin excludes the Recycle Bin and its subgroups from checks and the affected-account list by default. Enable **Include Recycle Bin entries** if you deliberately want deleted entries included. Existing tags on excluded entries are preserved. The summary distinguishes breaches found during the main scan from accounts currently flagged after queued automatic rechecks; these counts can differ when entries were skipped or edited during the scan. Individual notifications identify the checked entry and group locally.
+
+The plugin supports whole-field password references by entry UUID, including chains. Unsupported, missing or circular references are skipped and retain their previous result. **Cancel scan** stops a bulk check and keeps completed results. After a service failure, use **Resume automatic checks** to allow subsequent edits to trigger checks again.
+
+## Synchronised databases
+
+KeePass synchronisation chooses entry data using entry modification times. With **Update entry timestamps when breach information changes** disabled, equal-timestamp copies with different breach tags or counts can overwrite one another according to merge direction. Enable that option when you want changed breach metadata to participate in normal entry synchronisation; it also updates the entry's modification and access dates. This does not resolve unrelated simultaneous edits or guarantee which copy wins a later conflict. Recheck passwords after a conflict if the recorded results are uncertain.
 
 ## Building and testing
 
@@ -29,7 +39,7 @@ dotnet build tests/RegressionTests.csproj -c Release
 
 The regression harness uses synthetic in-memory entries and fake HTTP responses. Add `--live` to make one real range request for the synthetic hash in the HIBP documentation. It does not open or save a password database. Release output is `HaveIBeenPwnedKeePassPlugin/bin/Release/HaveIBeenPwnedPlugin.dll`.
 
-Optional companion-plugin checks accept `--dashboarder` followed by a locally built Dashboarder DLL and `--fluent` followed by the Fluent Theme v1.5.2026.1111 DLL. These test specific mutation/rendering paths; see the review for the scope and remaining manual checks.
+Optional companion-plugin checks accept `--dashboarder` followed by a locally built Dashboarder DLL and `--fluent` followed by a trusted Fluent Theme DLL. The Fluent Theme tests cover result windows, live palette changes, cleanup and tag repainting. They use internal theme APIs tested with v1.53 and may need updating for other versions. The plugin itself uses KeePass's window manager and has no dependency on Fluent Theme.
 
 ## Original plugin
 

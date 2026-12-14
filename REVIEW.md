@@ -4,6 +4,14 @@ lang: en-GB
 
 # Plugin review and maintenance changes
 
+## v0.12.0
+
+Three reviewers examined data handling, window and request lifetimes, and theme compatibility across the maintenance forks. Regression tests first reproduced three failures. A partial HTTP response could incorrectly clear a tag, an unsupported response encoding could escape normal error handling, and a registered Unicode placeholder could be treated as a literal password. The fixes reject incomplete responses, report decoding errors and recognise those hints without executing them.
+
+The release candidate passed 137 checks, including synthetic database sessions, cancellation, queued checks, edited references, Dashboarder 1.5.0 icon changes and off-screen Fluent Theme 1.53 palette changes. The tests used simulated HIBP responses. A live vault and the appearance of the Windows title bar were outside this test.
+
+## Previous review
+
 Reviewed upstream commit `bcb87b41ceed4ee32d11169dc1b25ae6105d9ffb` (v0.10.0). This is a source review with targeted regression testing, not an independent security certification or an audit of KeePass itself.
 
 ## Findings addressed

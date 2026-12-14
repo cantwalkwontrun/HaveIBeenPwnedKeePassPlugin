@@ -116,12 +116,13 @@ internal static partial class Program
                     }
                     var task = (Task<string[]>)Invoke(plugin, "CheckAllPasswordsAsync", host.Database, new FakeLogger());
                     context.Until(() => task.IsCompleted); var summary = task.GetAwaiter().GetResult();
-                    Assert(requests == 3);
+                    Assert(requests == 2);
                     if (captured)
                     {
                         Assert(shown != null && shown.Entries.UCount == 2);
                         Assert(ReferenceEquals(shown.Entries.GetAt(0), first) && ReferenceEquals(shown.Entries.GetAt(1), second));
-                        Assert(Array.IndexOf(summary, "Pwned entries: 2") >= 0);
+                        Assert(Array.IndexOf(summary, "Breached entries found during the main scan: 2") >= 0);
+                        Assert(Array.IndexOf(summary, "Currently flagged accounts (last recorded results): 2") >= 0);
                     }
                     else Assert(shown != null && shown.Entries.UCount == 0 && !first.HasTag("pwned"));
                 }
@@ -136,7 +137,8 @@ internal static partial class Program
             PwGroup shown = null; Set(plugin, "_displayEntryGroup", (Action<PwGroup>)(g => shown = g));
             var task = (Task<string[]>)Invoke(plugin, "CheckAllPasswordsAsync", host.Database, new FakeLogger());
             context.Until(() => task.IsCompleted); var summary = task.GetAwaiter().GetResult();
-            Assert(Array.IndexOf(summary, "Checked entries: 0") >= 0 && Array.IndexOf(summary, "Pwned entries: 0") >= 0);
+            Assert(Array.IndexOf(summary, "Checked entries: 0") >= 0 && Array.IndexOf(summary, "Breached entries found during the main scan: 0") >= 0);
+            Assert(Array.IndexOf(summary, "Currently flagged accounts (last recorded results): 1") >= 0);
             Assert(shown != null && shown.Entries.UCount == 1 && shown.Name.Contains("last recorded results"));
             Assert(!host.Database.Modified);
         }));
